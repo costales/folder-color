@@ -13,15 +13,17 @@
 
 import os, gettext, gi
 from pathlib import Path
-try:
-    gi.require_version("Gtk", "4.0")
-    gi.require_version("Gdk", "4.0")
-    from gi.repository import Nautilus, GObject, Gio, GLib, Gtk, Gdk
-    GTK4 = True
-except:
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import Nautilus, GObject, Gio, GLib, Gtk
-    GTK4 = False
+# The release scripts replace the Nautilus namespace for Caja and Nemo.
+versions = gi.Repository.get_default().enumerate_versions("Nautilus")
+gi.require_version("Nautilus", sorted(versions)[-1])
+from gi.repository import Nautilus, GObject, Gio, GLib
+
+GTK4 = gi.get_required_version("Nautilus").startswith("4.")
+gi.require_version("Gtk", "4.0" if GTK4 else "3.0")
+if GTK4:
+    from gi.repository import Gtk, Gdk
+else:
+    from gi.repository import Gtk
 
 # i18n
 gettext.textdomain("folder-color")
@@ -214,27 +216,22 @@ class FolderColor:
 
     def get_is_modified(self, items):
         """Restore is enabled?"""
-        # For each dir, search custom icon or emblem
-        for item in items:
-            # Get metadata file/folder
-            item_path = item.get_location().get_path()
-            item = Gio.File.new_for_path(item_path)
-            info = item.query_info("metadata", 0, None)
-            # If any metadata then restore menu
-            if info.get_attribute_as_string("metadata::custom-icon-name") or \
-               info.get_attribute_as_string("metadata::custom-icon") or \
-               info.get_attribute_as_string("metadata::emblems"):
-                self.is_modified = True
-                return True
-        self.is_modified = False
-        return False
+        self.is_modified = any(
+            not item.is_gone()
+            and item.get_string_attribute("folder-color::customized") == "yes"
+            for item in items
+        )
+        return self.is_modified
 
-class FolderColorMenu(GObject.GObject, Nautilus.MenuProvider):
+class FolderColorMenu(GObject.GObject, Nautilus.MenuProvider,
+                      Nautilus.InfoProvider):
     """File Browser Menu"""
     def __init__(self):
         GObject.Object.__init__(self)
         self.all_dirs = True
         self.foldercolor = FolderColor()
+        self._restore_requests = {}
+        self._restore_revisions = {}
         self.theme = Gtk.Settings.get_default().get_property("gtk-icon-theme-name")
         self._load_theme()
 
@@ -311,11 +308,85 @@ class FolderColorMenu(GObject.GObject, Nautilus.MenuProvider):
 
         return top_menuitem,
 
+    def update_file_info_full(self, provider, handle, closure, file):
+        if file.get_uri_scheme() != 'file' or file.is_gone():
+            return Nautilus.OperationResult.COMPLETE
+        self._start_restore_info(provider, handle, closure, file)
+        return Nautilus.OperationResult.IN_PROGRESS
+
+    def _start_restore_info(self, provider, handle, closure, file):
+        uri = file.get_uri()
+        state = (
+            provider, handle, closure, file, Gio.Cancellable(),
+            self._restore_revisions.get(uri, 0),
+        )
+        self._restore_requests[hash(handle)] = state
+        Gio.File.new_for_uri(uri).query_info_async(
+            'metadata::custom-icon-name,metadata::custom-icon,'
+            'metadata::emblems',
+            Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT_IDLE,
+            state[4], self._restore_info_ready, state,
+        )
+
+    def cancel_update(self, provider, handle):
+        state = self._restore_requests.pop(hash(handle), None)
+        if state is not None:
+            state[4].cancel()
+
+    def _restore_info_ready(self, source, result, state):
+        provider, handle, closure, file, cancellable, revision = state
+        try:
+            info = source.query_info_finish(result)
+        except GLib.Error:
+            info = None
+        if self._restore_requests.get(hash(handle)) is not state:
+            return
+        if revision != self._restore_revisions.get(file.get_uri(), 0):
+            self._start_restore_info(provider, handle, closure, file)
+            return
+        self._restore_requests.pop(hash(handle))
+        status = Nautilus.OperationResult.FAILED
+        if info is not None:
+            customized = any(
+                info.get_attribute_as_string(attribute)
+                for attribute in (
+                    'metadata::custom-icon-name', 'metadata::custom-icon',
+                    'metadata::emblems',
+                )
+            )
+            file.add_string_attribute(
+                'folder-color::customized', 'yes' if customized else 'no',
+            )
+            status = Nautilus.OperationResult.COMPLETE
+        Nautilus.info_provider_update_complete_invoke(
+            closure, provider, handle, status,
+        )
+        self.emit('items_updated')
+
+    def _record_customization(self, items, customized):
+        for item in items:
+            if item.is_gone():
+                continue
+            uri = item.get_uri()
+            self._restore_revisions[uri] = (
+                self._restore_revisions.get(uri, 0) + 1
+            )
+            item.invalidate_extension_info()
+            if customized is not None:
+                item.add_string_attribute(
+                    'folder-color::customized',
+                    'yes' if customized else 'no',
+                )
+        self.emit('items_updated')
+
     def _menu_activate_color(self, menu, items, color):
         """Menu: Clicked color"""
         for item in items:
             if not item.is_gone():
                 self.foldercolor.set_color(item.get_location().get_path(), color)
+
+        self._record_customization(items, True)
 
     def _menu_activate_emblem(self, menu, items, emblem):
         """Menu: Clicked emblem"""
@@ -323,8 +394,12 @@ class FolderColorMenu(GObject.GObject, Nautilus.MenuProvider):
             if not item.is_gone():
                 self.foldercolor.set_emblem(item.get_location().get_path(), emblem)
 
+        self._record_customization(items, True)
+
     def _menu_activate_restore(self, menu, items):
         """Menu: Clicked restore"""
         for item in items:
             if not item.is_gone():
                 self.foldercolor.set_restore(item.get_location().get_path())
+
+        self._record_customization(items, False)
