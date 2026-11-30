@@ -315,7 +315,7 @@ class FolderColorMenu(GObject.GObject, Nautilus.MenuProvider):
         """Menu: Clicked color"""
         for item in items:
             if not item.is_gone():
-                self.foldercolor.set_color(item.get_location().get_path(), color)
+                self.foldercolor.set_color(item.get_location().get_path(), color, False)
 
     def _menu_activate_emblem(self, menu, items, emblem):
         """Menu: Clicked emblem"""
